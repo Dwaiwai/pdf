@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes" />
+<title>高清PDF分割-专业全兼容版</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.min.js"></script>
+<script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<style>
+  :root { --primary: #007aff; --bg: #f2f2f7; }
+  body { margin: 0; font-family: -apple-system, sans-serif; background: var(--bg); display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+
+  header { background: #fff; padding: 10px; box-shadow: 0 1px 5px rgba(0,0,0,0.1); z-index: 100; flex-shrink: 0; }
+  .row { display: flex; gap: 8px; margin-bottom: 8px; }
+  
+  .btn { flex: 1; border: none; padding: 12px 5px; border-radius: 8px; background: var(--primary); color: white; font-weight: bold; font-size: 14px; box-shadow: 0 3px 0 #005bbd; }
+  .btn:active { transform: translateY(2px); box-shadow: none; }
+  .btn-green { background: #34c759; box-shadow: 0 3px 0 #248a3d; }
+  .btn-gray { background: #8e8e93; box-shadow: 0 3px 0 #636366; font-size: 12px; }
+
+  .adjust-box { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-bottom: 8px; }
+  .adj-btn { padding: 12px 5px; background: #fff; border: 1px solid #d1d1d6; border-radius: 8px; font-weight: bold; font-size: 14px; text-align: center; }
+
+  .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+  .pane { position: relative; background: #525659; border: 1px solid #ccc; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
+  #pane-source { flex: 6; } 
+  #pane-result { flex: 4; background: #444; border-top: 4px solid #007aff; }
+
+  .label { position: sticky; top: 0; left: 0; background: rgba(0,0,0,0.8); color: #fff; padding: 4px 10px; border-radius: 0 0 8px 0; font-size: 11px; z-index: 60; }
+
+  /* 核心：红线层 */
+  #lineLayer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 50; }
+  .cut-line { position: absolute; background: #ff3b30; width: 3px; height: 100%; top: 0; box-shadow: 0 0 10px rgba(255,0,0,0.5); pointer-events: auto; }
+  .cut-line::after { content: ""; position: absolute; inset: -30px; } /* 增大触摸面积 */
+
+  .pdf-pages-container { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 15px 0; width: 100%; }
+  canvas { background: white; box-shadow: 0 4px 15px rgba(0,0,0,0.4); max-width: 92%; height: auto !important; }
+  
+  #loading { position: fixed; inset: 0; background: rgba(0,0,0,0.5); color: white; display: none; flex-direction: column; align-items: center; justify-content: center; z-index: 999; }
+</style>
+</head>
+<body>
+
+<div id="loading"><div>处理中，请稍候...</div></div>
+
+<header>
+  <div class="row">
+    <input id="pdfInput" type="file" accept="application/pdf" style="width: 50%; font-size: 12px;" />
+    <button class="btn" onclick="autoSplit()">自动等分</button>
+    <button class="btn btn-green" onclick="handleSave()">保存下载</button>
+  </div>
+  <div class="adjust-box">
+    <button class="adj-btn" onclick="move(-10)">快左</button>
+    <button class="adj-btn" onclick="move(-1)">左调</button>
+    <button class="adj-btn" onclick="move(1)">右调</button>
+    <button class="adj-btn" onclick="move(10)">快右</button>
+  </div>
+  <div class="row">
+    <button class="btn btn-gray" onclick="previewFull('source')">原文件新窗口</button>
+    <button class="btn btn-gray" onclick="previewFull('result')">结果新窗口</button>
+  </div>
+</header>
+
+<div class="main">
+  <div class="pane" id="pane-source">
+    <span class="label">操作区：拖动红线（支持多页滚动）</span>
+    <div id="lineLayer"></div>
+    <div id="sourceContainer" class="pdf-pages-container"></div>
+  </div>
+
+  <div class="pane" id="pane-result">
+    <span class="label">实时预览区</span>
+    <div id="resultContainer" class="pdf-pages-container"></div>
+  </div>
+</div>
+
+<script>
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.worker.min.js';
+
+  let rawBuffer = null;
+  let pdfLibDoc = null;
+  let pdfJsDoc = null;
+  let selectedLine = null;
+  let updateTimer = null;
+
+  // 1. 高清加载所有页面
+  document.getElementById("pdfInput").onchange = async (e) => {
+    const file = e.target.files[0];
+    if(!file) return;
+    
+    showLoading(true);
+    rawBuffer = await file.arrayBuffer();
+    pdfLibDoc = await PDFLib.PDFDocument.load(rawBuffer);
+    pdfJsDoc = await pdfjsLib.getDocument({data: rawBuffer}).promise;
+
+    await renderAllPages(pdfJsDoc, "sourceContainer");
+    autoSplit();
+    showLoading(false);
+  };
+
+  async function renderAllPages(doc, containerId) {
+    const container = document.getElementById(containerId);
+    container.innerHTML = "";
+    for(let i=1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      
+      // 设定高清倍率 2.0
+      const viewport = page.getViewport({scale: 2.0});
+      canvas.height = viewport.height;
+      canvas.width = viewport.width;
+      
+      await page.render({canvasContext: ctx, viewport: viewport}).promise;
+      container.appendChild(canvas);
+    }
+    // 动态调整红线层高度
+    document.getElementById("lineLayer").style.height = container.scrollHeight + "px";
+  }
+
+  // 2. 初始化红线
+  function autoSplit() {
+    if(!pdfJsDoc) return;
+    const layer = document.getElementById("lineLayer");
+    layer.innerHTML = "";
+    
+    const line = document.createElement("div");
+    line.className = "cut-line";
+    line.style.left = "50%";
+    layer.appendChild(line);
+    selectedLine = line;
+
+    // 触摸拖动
+    let isDragging = false;
+    line.ontouchstart = (e) => { isDragging = true; e.preventDefault(); };
+    document.addEventListener("touchmove", (e) => {
+      if(!isDragging) return;
+      const rect = document.getElementById("pane-source").getBoundingClientRect();
+      const x = ((e.touches[0].clientX - rect.left) / rect.width) * 100;
+      line.style.left = Math.max(0, Math.min(100, x)) + "%";
+      scheduleUpdate();
+    }, {passive: false});
+    document.addEventListener("touchend", () => isDragging = false);
+    
+    scheduleUpdate();
+  }
+
+  // 3. 微调按钮
+  window.move = (px) => {
+    if(!selectedLine) return;
+    const rect = document.getElementById("pane-source").getBoundingClientRect();
+    const currentPercent = parseFloat(selectedLine.style.left);
+    const movePercent = (px / rect.width) * 100;
+    selectedLine.style.left = (currentPercent + movePercent) + "%";
+    scheduleUpdate();
+  };
+
+  // 4. 更新预览（防抖）
+  function scheduleUpdate() {
+    clearTimeout(updateTimer);
+    updateTimer = setTimeout(updateResultPreview, 400);
+  }
+
+  async function updateResultPreview() {
+    if(!pdfLibDoc || !selectedLine) return;
+    const ratio = parseFloat(selectedLine.style.left) / 100;
+
+    const outDoc = await PDFLib.PDFDocument.create();
+    const pages = pdfLibDoc.getPages();
+
+    // 预览模式：仅处理前两页以保证流畅，保存时处理全量
+    const pagesToPreview = pages.slice(0, 4); 
+
+    for (const page of pagesToPreview) {
+      const { width, height } = page.getSize();
+      for (let i = 0; i < 2; i++) {
+        const [embedded] = await outDoc.embedPages([page]);
+        const newPage = outDoc.addPage([i === 0 ? width * ratio : width * (1 - ratio), height]);
+        newPage.drawPage(embedded, { x: i === 0 ? 0 : -width * ratio, y: 0 });
+      }
+    }
+
+    const pdfBytes = await outDoc.save();
+    const previewDoc = await pdfjsLib.getDocument({data: pdfBytes}).promise;
+    await renderAllPages(previewDoc, "resultContainer");
+  }
+
+  // 5. 兼容苹果手机的保存/预览逻辑
+  window.handleSave = async () => {
+    showLoading(true);
+    const bytes = await generateFinalPdf();
+    const blob = new Blob([bytes], {type: 'application/pdf'});
+    const url = URL.createObjectURL(blob);
+    
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "高清分割文档.pdf";
+    document.body.appendChild(a);
+    a.click(); // 尝试触发自动下载
+    
+    // 针对 iOS：如果 1秒后还没反应，提示用户手动保存或直接打开
+    setTimeout(() => {
+        window.open(url, '_blank');
+        showLoading(false);
+    }, 1000);
+  };
+
+  window.previewFull = async (type) => {
+    showLoading(true);
+    let bytes;
+    if(type === 'source') {
+      bytes = rawBuffer;
+    } else {
+      bytes = await generateFinalPdf();
+    }
+    const blob = new Blob([bytes], {type: 'application/pdf'});
+    const url = URL.createObjectURL(blob);
+    window.open(url, '_blank');
+    showLoading(false);
+  };
+
+  async function generateFinalPdf() {
+    const ratio = parseFloat(selectedLine.style.left) / 100;
+    const outDoc = await PDFLib.PDFDocument.create();
+    for (const page of pdfLibDoc.getPages()) {
+      const { width, height } = page.getSize();
+      for (let i = 0; i < 2; i++) {
+        const [embedded] = await outDoc.embedPages([page]);
+        const newPage = outDoc.addPage([i === 0 ? width * ratio : width * (1 - ratio), height]);
+        newPage.drawPage(embedded, { x: i === 0 ? 0 : -width * ratio, y: 0 });
+      }
+    }
+    return await outDoc.save();
+  }
+
+  function showLoading(show) {
+    document.getElementById("loading").style.display = show ? "flex" : "none";
+  }
+</script>
+</body>
+</html>
